@@ -1,0 +1,186 @@
+// Copyright 2026 克里斯提亚娜. Light-space flux relative to unobstructed illumination.
+// 8x8 tiles, 192 texels per tile. See MeshBeamSlice in core.slang.
+#pragma kernel Clear
+#pragma kernel Shoot
+#pragma kernel Resolve
+Texture2D<float4> _Faces;
+float4x4 _ToLocal;
+#define GLIM_TO_LOCAL _ToLocal
+#include "../Runtime/OpticalPath.cginc"
+
+RWStructuredBuffer<uint4> _Flux;
+RWStructuredBuffer<int2> _Bend;
+RWStructuredBuffer<uint3> _Entry, _Leave;
+RWStructuredBuffer<uint> _Pixels, _Angles, _Paths;
+int _WritePaths;
+float _Start;
+float3 _Center, _Axis, _Right, _Up, _Tint;
+float _Distance, _Span, _Width, _Depth, _Aperture, _IOR, _Frost;
+float2 _Opacity;
+static const uint N=192, W=1536;
+static const float Precision=65536;
+uint offset(uint2 p,uint z) {
+    p+=uint2(z&7,z>>3)*N;
+    return p.y*W+p.x;
+}
+[numthreads(8,8,1)]
+void Clear(uint3 id:SV_DispatchThreadID){
+    uint k=id.y*W+id.x;
+    _Flux[k]=0; _Bend[k]=0;
+    [branch] if(_WritePaths){ _Entry[k]=0; _Leave[k]=0; }
+}
+float2 project(float3 v){return float2(dot(v,_Right),dot(v,_Up));}
+float3 lift(float2 v){return _Right*v.x+_Up*v.y;}
+uint hash32(uint v){
+    v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;
+    return v^(v>>16);
+}
+float2 noise(uint i){return (float2(hash32(i),hash32(i+1))+.5)*2.32830643654e-10;}
+float2 disk(uint i){
+    float2 u=noise(i);
+    return sqrt(u.x)*float2(cos(u.y*6.2831853),sin(u.y*6.2831853));
+}
+void deposit(uint2 p,uint z,float4 value,float2 slope,float3 entry,float3 leave){
+    uint k=offset(p,z);
+    uint4 v=(uint4)round(min(value,512)*Precision);
+    if(v.w>0)InterlockedAdd(_Flux[k].w,v.w);
+    else {
+        float lum=dot(value.rgb,float3(.2126,.7152,.0722));
+        int2 moment=(int2)round(clamp(slope,-4,4)*lum*16384);
+        [branch] if(_WritePaths){
+            // Fixed-point additions keep repeated bakes independent of thread
+            // order. Both ends are weighted by the same photon luminance.
+            uint3 a=(uint3)round(entry*lum*65536);
+            uint3 b=(uint3)round(leave*lum*65536);
+            InterlockedAdd(_Entry[k].x,a.x);
+            InterlockedAdd(_Entry[k].y,a.y);
+            InterlockedAdd(_Entry[k].z,a.z);
+            InterlockedAdd(_Leave[k].x,b.x);
+            InterlockedAdd(_Leave[k].y,b.y);
+            InterlockedAdd(_Leave[k].z,b.z);
+        }
+        InterlockedAdd(_Bend[k].x,moment.x);
+        InterlockedAdd(_Bend[k].y,moment.y);
+        InterlockedAdd(_Flux[k].x,v.x);
+        InterlockedAdd(_Flux[k].y,v.y);
+        InterlockedAdd(_Flux[k].z,v.z);
+    }
+}
+void splat(float2 pos,uint z,float4 value,float2 slope,float3 entry,float3 leave){
+    float2 uv=(pos/_Width+.5)*(N-1);
+    if(any(uv<0)||any(uv>=float(N)-1.0))return;
+    uint2 p=(uint2)uv;
+    float2 a=frac(uv),b=1-a;
+    deposit(p,z,value*b.x*b.y,slope,entry,leave);
+    deposit(p+uint2(1,0),z,value*a.x*b.y,slope,entry,leave);
+    deposit(p+uint2(0,1),z,value*b.x*a.y,slope,entry,leave);
+    deposit(p+uint2(1,1),z,value*a.x*a.y,slope,entry,leave);
+}
+// The source and destination grids are normal to _Axis. Account for
+// changing solid angle at a finite source, including off-axis rays.
+float solidAngle(float2 p,float z){
+    float inv=rsqrt(dot(p,p)+z*z);
+    return z*inv*inv*inv;
+}
+[numthreads(8,8,1)]
+void Shoot(uint3 id:SV_DispatchThreadID){
+    uint seed=(id.y*768+id.x)*8;
+    float dx=_Span/768;
+    float2 q=(float2(id.xy)+noise(seed)-384)*dx;
+    float2 emitter=disk(seed+2)*_Aperture;
+    bool localLight=_Distance>0;
+    float2 slope=localLight?(q-emitter)/max(_Distance,1e-6):emitter;
+    float3 d=normalize(_Axis+lift(slope));
+    float3 p=_Center+lift(q)-d*(localLight?_Distance:_Span)/dot(d,_Axis);
+    float3 energy=1;
+    uint prev=0;
+    bool inside=false,escaped=false;
+    float first=0,blur=0;
+    float3 entry=0;
+    [loop] for(int bounce=0;bounce<12;bounce++){
+        Hit h=closest(p,d,1e5,prev);
+        if(h.addr==0){escaped=!inside;break;}
+        p+=d*h.t;
+        if(prev==0){
+            first=dot(p-_Center,_Axis);
+            entry=saturate(float3(.5+project(p-_Center)/_Width,(first-_Start)/_Depth));
+        }
+        prev=h.addr;
+        if(inside)energy*=pow(clamp(_Tint,.0001,1),h.t);
+        float kind=fetch(prev).w;
+        if(kind>.5){energy*=1-(kind<1.5?_Opacity.x:_Opacity.y);continue;}
+        float3 gn;
+        float3 n=surfaceNormal(h,d,gn);
+        float eta=inside?_IOR:rcp(_IOR);
+        float3 t=refract(d,n,eta);
+        if(dot(t,gn)>0){n=gn;t=refract(d,n,eta);}
+        if(dot(t,t)<1e-8){
+            d=reflect(d,n);
+            if(dot(d,gn)<=0)d=reflect(d,gn);
+        }else{
+            energy*=1-fresnel(saturate(-dot(n,d)),saturate(-dot(n,t)),rcp(eta));
+            inside=!inside;d=normalize(t);
+            blur=min(.4,blur+.16*_Frost*_Frost*abs(eta-1));
+        }
+    }
+    // A transparent, index-matched exit replaces its own incident ray.
+    // Skip both splats so slices through a thick wall are neutral as well.
+    if(prev==0 || (_IOR==1 && all(energy>=.999999) && all(_Tint>=.999999)))return;
+    float outZ=dot(p-_Center,_Axis),cosine=dot(d,_Axis);
+    float2 exitPos=project(p-_Center);
+    float3 leave=saturate(float3(.5+exitPos/_Width,(outZ-_Start)/_Depth));
+    float2 outgoing=project(d)/max(cosine,.001)+disk(seed+4)*blur;
+    float weight=dx*(N-1)/_Width;
+    weight*=weight;
+    float source=localLight?solidAngle(q-emitter,_Distance):1;
+    [loop] for(uint k=0;k<64;k++){
+        float z=_Start+_Depth*k/63;
+        if(z<first)continue;
+        float mag=localLight?1+z/max(_Distance,1e-6):1;
+        splat(q+z*slope,k,float4(0,0,0,weight*mag*mag),0,0,0);
+        if(!escaped||cosine<=.001||z<outZ)continue;
+        float2 xy=exitPos+(z-outZ)*outgoing;
+        float ratio=localLight?source/max(1e-12,solidAngle(xy-emitter,_Distance+z)):1;
+        float2 straight=localLight?(xy-emitter)/max(.0001,_Distance+z):0;
+        splat(xy,k,float4(energy*(weight*ratio),0),outgoing-straight,entry,leave);
+    }
+}
+[numthreads(8,8,1)]
+void Resolve(uint3 id:SV_DispatchThreadID){
+    uint k=id.y*W+id.x;
+    uint2 a=id.xy%N;
+    float3 flux=1; float2 delta=0;
+    float3 entry=0,leave=0; float confidence=0;
+    if(all(a>0)&&all(a<N-1)){
+        float4 v=0;
+        [unroll] for(int j=-1;j<=1;j++)
+        [unroll] for(int i=-1;i<=1;i++)
+        {
+            uint index=(uint)(int(k)+j*int(W)+i);
+            float w=(2-abs(i))*(2-abs(j));
+            v+=float4(_Flux[index])*w;
+            delta+=float2(_Bend[index])*w;
+            [branch] if(_WritePaths){
+                entry+=float3(_Entry[index])*w;
+                leave+=float3(_Leave[index])*w;
+            }
+        }
+        v*=1/(16*Precision);
+        flux=max(0,1+(v.rgb-v.w)/max(1,v.w));
+        const float3 Y=float3(.2126,.7152,.0722);
+        float amount=dot(v.rgb,Y);
+        float total=max(1,v.w)*max(.001,dot(flux,Y));
+        delta/=16*16384*total;
+        confidence=sqrt(saturate(amount/total));
+        float scale=confidence/(16*Precision*max(.00001,amount));
+        entry*=scale;
+        leave*=scale;
+    }
+    uint3 b=(uint3)min(255,round(sqrt(flux)*32));
+    uint2 d=(uint2)clamp(round(128+delta*64),0,255);
+    uint3 start=(uint3)round(saturate(entry)*255);
+    uint3 end=(uint3)round(saturate(leave)*255);
+    [branch] if(_WritePaths)_Paths[k]=start.x|(start.y<<8)|(end.x<<16)|(end.y<<24);
+    _Angles[k]=d.x|(d.y<<8)|(start.z<<16)|(end.z<<24);
+    _Pixels[k]=b.r|(b.g<<8)|(b.b<<16)|((uint)round(confidence*255)<<24);
+}

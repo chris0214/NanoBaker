@@ -1,0 +1,75 @@
+#if UNITY_EDITOR
+using System;
+using UnityEngine;
+
+namespace Glim
+{
+    public enum LightmapSaveFormat : int
+    {
+        EXR = 0,
+        Asset = 1,
+    }
+
+    public enum UVPackingType : int
+    {
+        None = 0,
+        ScaleOffset = 1,
+        SplitCharts = 2,
+    }
+
+    public enum Resolution : uint
+    {
+        _64 = 64,
+        _128 = 128,
+        _256 = 256,
+        _512 = 512,
+        _1024 = 1024,
+        _2048 = 2048,
+        _4096 = 4096,
+        _8192 = 8192
+    }
+
+    [CreateAssetMenu(menuName = GlimLightmapper.ProductName + "/光照贴图组")]
+    public class GlimLightmapGroup : ScriptableObject
+    {
+        public Resolution resolution = Resolution._2048;
+        public uint Width => (uint)resolution;
+        public uint Height => (uint)resolution;
+
+        [Tooltip(
+@"None:
+Use UVs directly from the mesh without any packing. Useful for manually creating the lightmap atlas in external software.
+
+ScaleOffset:
+Packs UVs by offsetting and scaling the entire mesh similar to the built-in lightmapper. This mode requires the mesh to have enough padding between the charts the model importer generated.
+
+SplitCharts:
+Highest Quality UV packing. Each mesh is split into multiple charts and allows individual UV islands to get packed separately and more efficiently. Only works with static batching.
+Generated UV Meshes are stored in the Lighting Data Asset file itself, which Unity applies at runtime. At build time these UVs get merged into the statically batched mesh, without taking up additional memory.
+Renderers that aren't Batching Static or use a shader with DisableBatching fall back to ScaleOffset. GPU instanced materials are fine, static batching takes precedence.
+
+Individual renderers can override ScaleOffset/SplitCharts with Glim Renderer Settings, both modes can be mixed in one group.
+")]
+        public UVPackingType packingType = UVPackingType.ScaleOffset;
+        public bool bruteForce = false;
+
+        // [Tooltip("Scales up smaller charts to ensure there is enough padding, however the lightmap packing will fail if there is not enough resolution to satify all constraints, and resolution of other objects will decrease")]
+        // public bool ensurePadding = false;
+        [NonSerialized] public bool ensurePadding = false;
+        public bool holeFilling = false;
+
+        [Tooltip("How much the world space size of a mesh affects the scale of the UVs in the lightmap")]
+        [Range(0.0f, 1.0f)] public float scaleExponent = 0.8f;
+        [Range(5, 30)] public uint packingIterations = 5;
+        [HideInInspector] public uint lightmapUVHash = 0;
+
+
+        public bool denoise = true;
+        public bool fixSeams = true;
+        public bool dilate = true;
+
+        [Tooltip("When enabled the lightmap group will only be used temporarly during the bake, and discarded after without taking up any space. This allows renderers to contribute to lighting during bake, but use light probes or light volumes instead.")]
+        public bool discard = false;
+    }
+}
+#endif

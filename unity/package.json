@@ -1,0 +1,32 @@
+{
+  "name": "io.github.z3y.glim",
+  "description": "Unity BIRP 光照烘焙与编辑器预览。标准版内置 Glim 烘焙核心和 OIDN，支持中文调光、独立 AO、软阴影、逐像素反射，以及 Standard 和基础 NaPBR 材质编辑。",
+  "version": "0.16.0-preview.9",
+  "unity": "2022.3",
+  "displayName": "NanoBaker",
+  "samples": [
+    {
+      "displayName": "光学试灯材质 · BIRP",
+      "description": "球体双面折射、半透明叠色和单次散射雾。叠色与雾需要 VRC Light Volumes。请使用透视相机并开启深度纹理。",
+      "path": "Samples~/Optics"
+    }
+  ],
+  "hideInEditor": false,
+  "gitDependencies": {},
+  "vpmDependencies": {},
+  "legacyFolders": {},
+  "legacyFiles": {},
+  "author": {
+    "name": "克里斯提亚娜/椰果柠檬冰茶"
+  },
+  "contributors": [
+    {
+      "name": "z3y",
+      "url": "https://github.com/z3y/glim"
+    }
+  ],
+  "dependencies": {
+    "com.unity.burst": "1.8.12",
+    "com.unity.mathematics": "1.2.6"
+  }
+}

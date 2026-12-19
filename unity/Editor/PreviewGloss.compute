@@ -1,0 +1,80 @@
+// Copyright 2026 克里斯提亚娜
+// Feed an ordinary BIRP material the prefiltered levels it expects from a baked probe.
+#pragma kernel FilterProbe
+TextureCube<float4> _Source;
+SamplerState sampler_Source;
+RWTexture2DArray<float4> _Filtered;
+int _Mip, _Side;
+
+float3 CubeDirection(uint face, float2 uv)
+{
+    if (face == 0) return float3(1, -uv.y, -uv.x);
+    if (face == 1) return float3(-1, -uv.y, uv.x);
+    if (face == 2) return float3(uv.x, 1, uv.y);
+    if (face == 3) return float3(uv.x, -1, -uv.y);
+    if (face == 4) return float3(uv.x, -uv.y, 1);
+    return float3(-uv.x, -uv.y, -1);
+}
+
+// Fine cubemap texels have fewer paths than a low-resolution face. Filter
+// only their sharp level, in linear HDR. Sample through the cube so taps
+// crossing an edge read the correct adjacent face.
+float3 MirrorRadiance(uint3 id, float3 axis)
+{
+    float3 c=_Source.SampleLevel(sampler_Source,axis,0).rgb;
+    float3 sum=c;
+    float total=1;
+    float energy=max(dot(c,c),1e-6);
+    [loop] for(int y=-2;y<=2;y++) [loop] for(int x=-2;x<=2;x++)
+    {
+        if (x==0 && y==0) continue;
+        float2 uv=2.0*(float2(id.xy)+float2(x,y)+.5)/_Side-1.0;
+        float3 v=_Source.SampleLevel(sampler_Source,CubeDirection(id.z,uv),0).rgb;
+        float3 delta=c-v;
+        float d=dot(delta,delta)/(energy+dot(v,v));
+        float w=exp2(-.34*(x*x+y*y)-6*d);
+        sum+=w*v;
+        total+=w;
+    }
+    return sum/total;
+}
+
+[numthreads(8,8,1)]
+void FilterProbe(uint3 id : SV_DispatchThreadID)
+{
+    uint side = _Side;
+    uint width = side >> _Mip;
+    if (any(id.xy >= width)) return;
+
+    float3 r = normalize(CubeDirection(id.z, (2.0 * (id.xy + 0.5) / width) - 1.0));
+    if(_Mip==0){
+        _Filtered[id]=float4(MirrorRadiance(id,r),1);
+        return;
+    }
+    float3 t = normalize(cross(abs(r.y) < 0.98 ? float3(0,1,0) : float3(1,0,0), r));
+    float3 b = cross(r,t);
+    // Inverse of NaPBR / Unity's perceptual roughness to mip conversion.
+    float rough = (1.7 - sqrt(max(0.0, 2.89 - 2.8 * saturate(_Mip / 6.0)))) / 1.4;
+    // Mip 0 is exact. For coarser levels include the texel footprint at
+    // the destination level, in addition to the microfacet distribution.
+    float a2 = min(1.0, rough*rough*rough*rough + 1.0 / (width * width));
+    float3 sum = 0;
+    float weight = 0;
+    const int count = 64;
+    [loop]
+    for (int k = 0; k < count; k++)
+    {
+        float u = (k + 0.5) / count;
+        float d = 1 + (a2-1)*u;
+        float nl = 2*(1-u)/d - 1;
+        if (nl <= 0) break;
+        float s,c;
+        sincos(k*2.39996323,s,c);
+        float3 ray = r*nl + (c*t+s*b)*sqrt(saturate(1-nl*nl));
+        float major = max(max(abs(ray.x),abs(ray.y)),abs(ray.z));
+        float lod = max(0,0.5*log2(3.14159265*side*side*a2/(count*d*d*major*major*major)));
+        sum += nl * _Source.SampleLevel(sampler_Source,ray,lod).rgb;
+        weight += nl;
+    }
+    _Filtered[id] = float4(sum/max(weight,1e-4),1.0);
+}
